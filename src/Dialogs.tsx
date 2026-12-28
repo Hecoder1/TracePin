@@ -52,7 +52,7 @@ function KeySettings({ available, saveKey }: { available: boolean; saveKey: (key
       <button className="btn primary" disabled={!value} onClick={() => save(value)}>保存</button>
       {available && <button className="text-tool" onClick={() => save('')}>清除密钥</button>}
     </div>
-    <p>密钥仅保存在当前标签页的会话存储中。确认发送时，本机服务会使用它向 DeepSeek 发起请求。</p>
+    <p>密钥保存在当前标签页的会话存储中。确认发送时，本站服务端会使用它向 DeepSeek 发起请求，应用不会在服务端保存密钥。</p>
   </section>
 }
 
@@ -97,7 +97,7 @@ export function Dialogs({modal, close, clearHistory, options, update, available,
       <button className="btn danger" onClick={clearHistory}>确认清空</button></div>
   </Dialog>
   return <Dialog title="AI 深度分析" icon={<Sparkles />} close={close}>
-    <p>确认后将以下 {excerpt.length} 行日志通过服务端发送给 DeepSeek 分析。已自动遮盖常见密钥和密码，请复核片段中是否还含有敏感信息。</p>
+    <p>确认后，你的 API Key 和以下 {excerpt.length} 行日志将通过本站服务端转发给 DeepSeek，使用你的账户额度。已遮盖常见密钥和密码，请复核片段中是否还含有敏感信息。</p>
     <pre className="preview">{excerpt.map(({number, text}) => number + '  ' + text).join('\n')}</pre>
     {!available && <button className="text-tool configure" onClick={configure}><Settings />前往设置填写 DeepSeek API Key</button>}
     <div className="dialog-actions">

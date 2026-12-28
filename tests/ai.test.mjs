@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events'
 import { Readable } from 'node:stream'
 import { beforeEach, test } from 'node:test'
 import { handleAI } from '../server/ai.mjs'
+import analyzeOnVercel from '../api/analyze.js'
 import { redactLines } from '../server/redact.mjs'
 
 const input = { lines: [{ number: 27, text: 'ECONNREFUSED' }] }
@@ -31,8 +32,9 @@ beforeEach(() => {
   }
 })
 
-async function request(body = input, headers = {}, path = '/api/analyze', method = 'POST') {
-  const req = Readable.from([Buffer.from(typeof body === 'string' ? body : JSON.stringify(body))])
+async function request(body = input, headers = {}, { path = '/api/analyze', method = 'POST', vercel = false, parsed = false } = {}) {
+  const req = Readable.from(parsed ? [] : [Buffer.from(typeof body === 'string' ? body : JSON.stringify(body))])
+  if (parsed) req.body = body
   req.method = method
   req.url = path
   req.socket = { encrypted: false }
@@ -41,12 +43,20 @@ async function request(body = input, headers = {}, path = '/api/analyze', method
   const result = {}
   res.writeHead = (status, headers) => Object.assign(result, { status, headers })
   res.end = content => { result.body = JSON.parse(content) }
-  await handleAI(req, res)
+  const handler = vercel ? analyzeOnVercel : handleAI
+  await handler(req, res)
   return result
 }
 
+function vercelRequest(body, headers = {}, parsed = true) {
+  const host = headers.host || 'tracepin.vercel.app'
+  return request(body, {
+    host, origin: 'https://' + host, 'x-forwarded-proto': 'https', 'sec-fetch-site': 'same-origin', ...headers,
+  }, { vercel: true, parsed })
+}
+
 test('never falls back to a machine key or a previous request', async () => {
-  assert.equal((await request({}, {}, '/api/status', 'GET')).status, 404)
+  assert.equal((await request({}, {}, { path: '/api/status', method: 'GET' })).status, 404)
   for (const authorization of [undefined, '', 'Bearer ', 'Bearer a b']) {
     assert.equal((await request(input, { authorization })).status, 401)
   }
@@ -55,6 +65,52 @@ test('never falls back to a machine key or a previous request', async () => {
   await request(input, { authorization: 'Bearer second' })
   assert.equal((await request(input, { authorization: undefined })).status, 401)
   assert.deepEqual(calls.map(c => c.options.headers.Authorization), ['Bearer first', 'Bearer second'])
+})
+
+test('Vercel accepts HTTPS origins after TLS termination with parsed and streamed JSON', async () => {
+  const body = { lines: [{ number: 27, text: 'ECONNREFUSED password=private-demo' }] }
+  for (const [host, parsed] of [['tracepin.vercel.app', true], ['tracepin-git-preview-test.vercel.app', false]]) {
+    const result = await vercelRequest(body, { host, authorization: 'Bearer isolated-demo' }, parsed)
+    assert.equal(result.status, 200)
+    assert.equal(result.headers['Cache-Control'], 'no-store')
+    assert.deepEqual(result.body, diagnosis)
+    const { url, options } = calls.at(-1)
+    assert.equal(url, 'https://api.deepseek.com/chat/completions')
+    assert.equal(options.headers.Authorization, 'Bearer isolated-demo')
+    assert.doesNotMatch(options.body, /private-demo|isolated-demo|machine-key-must-be-ignored/)
+    const userMessage = JSON.parse(options.body).messages[1].content
+    assert.deepEqual(JSON.parse(userMessage).lines, [{ number: 27, text: 'ECONNREFUSED password=***' }])
+  }
+  assert.equal(calls.length, 2)
+})
+
+test('Vercel rejects mismatched origins, missing keys and oversized bodies before calling DeepSeek', async () => {
+  assert.equal((await vercelRequest(input, { origin: 'https://other.vercel.app' })).status, 403)
+  assert.equal((await vercelRequest(input, { 'sec-fetch-site': 'cross-site' })).status, 403)
+  for (const authorization of [undefined, '', 'Bearer ']) {
+    assert.equal((await vercelRequest(input, { authorization })).status, 401)
+  }
+  const oversized = { ...input, padding: '测'.repeat(45_000) }
+  for (const parsed of [true, false]) {
+    assert.equal((await vercelRequest(oversized, {}, parsed)).status, 413)
+  }
+  assert.equal(calls.length, 0)
+})
+
+test('concurrent Vercel requests use only the key from their own caller', async () => {
+  const responses = await Promise.all(['alpha', 'beta'].map(label => vercelRequest(
+    { lines: [{ number: 27, text: 'ECONNREFUSED ' + label }] },
+    { authorization: 'Bearer demo-' + label },
+  )))
+  assert.deepEqual(responses.map(response => response.status), [200, 200])
+  assert.equal(calls.length, 2)
+  for (const { options } of calls) {
+    const { lines } = JSON.parse(JSON.parse(options.body).messages[1].content)
+    const label = lines[0].text.split(' ')[1]
+    assert.equal(options.headers.Authorization, 'Bearer demo-' + label)
+  }
+  assert.equal((await vercelRequest(input, { authorization: undefined })).status, 401)
+  assert.equal(calls.length, 2)
 })
 
 test('rejects cross-origin, malformed, oversize and ambiguous inputs locally', async () => {
@@ -148,6 +204,8 @@ test('rejects invented lines, truncated or malformed output and handles provider
     [() => completion({ ...diagnosis, steps: [{}] }), 502],
     [() => completion(diagnosis, 'length'), 502],
     [() => new Response('hidden'), 502],
+    [() => new Response('hidden', { status: 401 }), 401],
+    [() => new Response('hidden', { status: 402 }), 402],
     [() => new Response('hidden', { status: 429 }), 429],
     [() => { throw new Error('hidden') }, 502],
   ]) {

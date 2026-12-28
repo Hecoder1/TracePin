@@ -1,0 +1,8 @@
+.checks/
+.env
+.env.*
+*.log
+coverage/
+node_modules/
+dist/
+tests/

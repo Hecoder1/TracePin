@@ -18,11 +18,12 @@ function send(res, status, data) {
   res.end(JSON.stringify(data))
 }
 
-function sameOrigin(req) {
+function sameOrigin(req, vercel) {
   const { origin, host, 'sec-fetch-site': site } = req.headers
   if (site && site !== 'same-origin' && site !== 'none') return false
   if (!origin) return true
-  const protocol = req.socket.encrypted ? 'https' : 'http'
+  // TLS terminates before a request reaches the Vercel function.
+  const protocol = vercel || req.socket.encrypted ? 'https' : 'http'
   return origin === protocol + '://' + host
 }
 
@@ -52,10 +53,10 @@ function parseResult(response, lines) {
   return { rootLine, title, explanation, steps, category, confidence: rootLine === null ? 'low' : confidence }
 }
 
-export async function handleAI(req, res) {
+export async function handleAI(req, res, { vercel = false } = {}) {
   const fail = (status, error) => send(res, status, { error })
   const path = req.url?.split('?')[0]
-  if (!sameOrigin(req)) return fail(403, '请从当前站点发起请求。')
+  if (!sameOrigin(req, vercel)) return fail(403, '请从当前站点发起请求。')
   if (path !== '/api/analyze' || req.method !== 'POST') return fail(404, '接口不存在。')
   const key = /^Bearer ([\x21-\x7e]{1,512})$/.exec(req.headers.authorization ?? '')?.[1]
   if (!key) return fail(401, '请在偏好设置中填写 DeepSeek API Key。')
@@ -63,19 +64,31 @@ export async function handleAI(req, res) {
     return fail(415, '请使用 JSON 提交日志。')
   }
 
+  const maxBytes = 128 * 1024
+  const tooLarge = () => fail(413, '日志片段过大，请精简后重试。')
+  if (Number(req.headers['content-length']) > maxBytes) return tooLarge()
   let lines
   try {
-    let bytes = 0
-    const chunks = []
-    for await (const chunk of req.iterator({ destroyOnReturn: false })) {
-      bytes += chunk.length
-      if (bytes > 128 * 1024) {
-        req.resume()
-        return fail(413, '日志片段过大，请精简后重试。')
+    // Vercel can already have consumed the stream when parsing JSON.
+    let body = vercel ? req.body : undefined
+    if (body === undefined) {
+      let bytes = 0
+      const chunks = []
+      for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+        bytes += chunk.length
+        if (bytes > maxBytes) {
+          req.resume()
+          return tooLarge()
+        }
+        chunks.push(chunk)
       }
-      chunks.push(chunk)
+      body = Buffer.concat(chunks)
     }
-    lines = prepareLines(JSON.parse(Buffer.concat(chunks).toString('utf8')).lines)
+    if (Buffer.isBuffer(body) || typeof body === 'string') {
+      if (Buffer.byteLength(body) > maxBytes) return tooLarge()
+      body = JSON.parse(body.toString())
+    } else if (Buffer.byteLength(JSON.stringify(body)) > maxBytes) return tooLarge()
+    lines = prepareLines(body?.lines)
   } catch {
     return fail(400, '无法读取日志片段。')
   }
