@@ -2,8 +2,8 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { Readable } from 'node:stream'
 import { beforeEach, test } from 'node:test'
-import { handleAI } from '../server/ai.mjs'
-import analyzeOnVercel from '../api/analyze.js'
+import { handleAI } from '../server/node.mjs'
+import { onRequest } from '../functions/api/analyze.js'
 import { redactLines } from '../server/redact.mjs'
 
 const input = { lines: [{ number: 27, text: 'ECONNREFUSED' }] }
@@ -32,9 +32,8 @@ beforeEach(() => {
   }
 })
 
-async function request(body = input, headers = {}, { path = '/api/analyze', method = 'POST', vercel = false, parsed = false } = {}) {
-  const req = Readable.from(parsed ? [] : [Buffer.from(typeof body === 'string' ? body : JSON.stringify(body))])
-  if (parsed) req.body = body
+async function request(body = input, headers = {}, { path = '/api/analyze', method = 'POST' } = {}) {
+  const req = Readable.from([Buffer.from(typeof body === 'string' ? body : JSON.stringify(body))])
   req.method = method
   req.url = path
   req.socket = { encrypted: false }
@@ -43,16 +42,33 @@ async function request(body = input, headers = {}, { path = '/api/analyze', meth
   const result = {}
   res.writeHead = (status, headers) => Object.assign(result, { status, headers })
   res.end = content => { result.body = JSON.parse(content) }
-  const handler = vercel ? analyzeOnVercel : handleAI
-  await handler(req, res)
+  await handleAI(req, res)
+  result.headers = new Headers(result.headers)
   return result
 }
 
-function vercelRequest(body, headers = {}, parsed = true) {
-  const host = headers.host || 'tracepin.vercel.app'
-  return request(body, {
-    host, origin: 'https://' + host, 'x-forwarded-proto': 'https', 'sec-fetch-site': 'same-origin', ...headers,
-  }, { vercel: true, parsed })
+async function pagesRequest(body, headers = {}, stream = false) {
+  const { host = 'tracepin.pages.dev', ...overrides } = headers
+  const values = new Headers({
+    origin: 'https://' + host, 'sec-fetch-site': 'same-origin',
+    authorization: 'Bearer test-only', 'content-type': 'application/json',
+  })
+  for (const [name, value] of Object.entries(overrides)) {
+    if (value === undefined) values.delete(name)
+    else values.set(name, value)
+  }
+  const payload = new TextEncoder().encode(typeof body === 'string' ? body : JSON.stringify(body))
+  const request = new Request('https://' + host + '/api/analyze', {
+    method: 'POST', headers: values, duplex: 'half',
+    body: stream ? new ReadableStream({
+      start(controller) {
+        for (let offset = 0; offset < payload.length; offset += 1024) controller.enqueue(payload.slice(offset, offset + 1024))
+        controller.close()
+      },
+    }) : payload,
+  })
+  const res = await onRequest({ request, env: { DEEPSEEK_API_KEY: 'ignored-binding' } })
+  return { status: res.status, headers: res.headers, body: await res.json() }
 }
 
 test('never falls back to a machine key or a previous request', async () => {
@@ -67,15 +83,16 @@ test('never falls back to a machine key or a previous request', async () => {
   assert.deepEqual(calls.map(c => c.options.headers.Authorization), ['Bearer first', 'Bearer second'])
 })
 
-test('Vercel accepts HTTPS origins after TLS termination with parsed and streamed JSON', async () => {
+test('Cloudflare Pages accepts same-origin production and preview requests including streamed JSON', async () => {
   const body = { lines: [{ number: 27, text: 'ECONNREFUSED password=private-demo' }] }
-  for (const [host, parsed] of [['tracepin.vercel.app', true], ['tracepin-git-preview-test.vercel.app', false]]) {
-    const result = await vercelRequest(body, { host, authorization: 'Bearer isolated-demo' }, parsed)
+  for (const [host, stream] of [['tracepin.pages.dev', true], ['preview.tracepin.pages.dev', false]]) {
+    const result = await pagesRequest(body, { host, authorization: 'Bearer isolated-demo' }, stream)
     assert.equal(result.status, 200)
-    assert.equal(result.headers['Cache-Control'], 'no-store')
+    assert.equal(result.headers.get('Cache-Control'), 'no-store')
     assert.deepEqual(result.body, diagnosis)
     const { url, options } = calls.at(-1)
     assert.equal(url, 'https://api.deepseek.com/chat/completions')
+    assert.equal(options.redirect, 'manual')
     assert.equal(options.headers.Authorization, 'Bearer isolated-demo')
     assert.doesNotMatch(options.body, /private-demo|isolated-demo|machine-key-must-be-ignored/)
     const userMessage = JSON.parse(options.body).messages[1].content
@@ -84,21 +101,24 @@ test('Vercel accepts HTTPS origins after TLS termination with parsed and streame
   assert.equal(calls.length, 2)
 })
 
-test('Vercel rejects mismatched origins, missing keys and oversized bodies before calling DeepSeek', async () => {
-  assert.equal((await vercelRequest(input, { origin: 'https://other.vercel.app' })).status, 403)
-  assert.equal((await vercelRequest(input, { 'sec-fetch-site': 'cross-site' })).status, 403)
+test('Cloudflare Pages rejects mismatched origins, missing keys and oversized bodies before calling DeepSeek', async () => {
+  assert.equal((await pagesRequest(input, { origin: 'https://other.pages.dev' })).status, 403)
+  assert.equal((await pagesRequest(input, { 'sec-fetch-site': 'cross-site' })).status, 403)
   for (const authorization of [undefined, '', 'Bearer ']) {
-    assert.equal((await vercelRequest(input, { authorization })).status, 401)
+    assert.equal((await pagesRequest(input, { authorization })).status, 401)
   }
+  assert.equal((await pagesRequest(input, { 'content-length': '150000' })).status, 413)
+  assert.equal((await pagesRequest(input, { 'content-type': 'text/plain' })).status, 415)
+  assert.equal((await pagesRequest('invalid json')).status, 400)
   const oversized = { ...input, padding: '测'.repeat(45_000) }
-  for (const parsed of [true, false]) {
-    assert.equal((await vercelRequest(oversized, {}, parsed)).status, 413)
+  for (const stream of [true, false]) {
+    assert.equal((await pagesRequest(oversized, {}, stream)).status, 413)
   }
   assert.equal(calls.length, 0)
 })
 
-test('concurrent Vercel requests use only the key from their own caller', async () => {
-  const responses = await Promise.all(['alpha', 'beta'].map(label => vercelRequest(
+test('concurrent Cloudflare Pages requests use only the key from their own caller', async () => {
+  const responses = await Promise.all(['alpha', 'beta'].map(label => pagesRequest(
     { lines: [{ number: 27, text: 'ECONNREFUSED ' + label }] },
     { authorization: 'Bearer demo-' + label },
   )))
@@ -109,7 +129,7 @@ test('concurrent Vercel requests use only the key from their own caller', async 
     const label = lines[0].text.split(' ')[1]
     assert.equal(options.headers.Authorization, 'Bearer demo-' + label)
   }
-  assert.equal((await vercelRequest(input, { authorization: undefined })).status, 401)
+  assert.equal((await pagesRequest(input, { authorization: undefined })).status, 401)
   assert.equal(calls.length, 2)
 })
 
@@ -151,7 +171,7 @@ test('sends only masked lines as untrusted user data and returns only validated 
   ]
   const { status, body, headers } = await request({ lines, model: 'bad-model', messages: ['hidden'] })
   assert.equal(status, 200)
-  assert.equal(headers['Cache-Control'], 'no-store')
+  assert.equal(headers.get('Cache-Control'), 'no-store')
   assert.deepEqual(body, diagnosis)
   assert.equal(calls.length, 1)
   const { url, options } = calls[0]
@@ -204,6 +224,7 @@ test('rejects invented lines, truncated or malformed output and handles provider
     [() => completion({ ...diagnosis, steps: [{}] }), 502],
     [() => completion(diagnosis, 'length'), 502],
     [() => new Response('hidden'), 502],
+    [() => Response.redirect('https://example.com/other', 307), 502],
     [() => new Response('hidden', { status: 401 }), 401],
     [() => new Response('hidden', { status: 402 }), 402],
     [() => new Response('hidden', { status: 429 }), 429],

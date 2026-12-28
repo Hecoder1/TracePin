@@ -2,7 +2,7 @@ import { createServer } from 'node:http'
 import { readFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { handleAI } from './ai.mjs'
+import { handleAI } from './node.mjs'
 
 const root = new URL('../dist/', import.meta.url)
 const types = {

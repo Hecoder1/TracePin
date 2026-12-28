@@ -1,5 +1,7 @@
 # TracePin · 日志智能定位器
 
+[打开 TracePin](https://tracepin.pages.dev/)
+
 在工作台直接粘贴报错堆栈或拖入日志文件。TracePin 在浏览器中自动分析，折叠干扰信息，标记最可能的根因行并给出排查建议。单次输入支持 UTF-8 文本，最多 5 MB、10 万行。
 
 ## 启动
@@ -36,15 +38,29 @@ npm start
 
 打开右上角「偏好设置」，输入自己的 DeepSeek API Key 并保存。可在同一位置替换或清除密钥。密钥保存在当前标签页的 sessionStorage 中，刷新后仍可用。共用设备上请在使用完毕后主动清除。
 
-确认分析时，浏览器通过 Authorization 请求头将密钥传给本站的 `/api/analyze`，由本地 Node.js 服务或 Vercel 函数向 DeepSeek 转发请求。应用不在服务端保存密钥，也不从环境变量或 .env 获取 DeepSeek 配置。模型为 `deepseek-flash`，用量按 [DeepSeek 的模型价格](https://api-docs.deepseek.com/quick_start/pricing/)计费。
+确认分析时，浏览器通过 Authorization 请求头将密钥传给本站的 `/api/analyze`。线上由 Cloudflare Pages Functions 转发，本地由 Node.js 服务转发。两者都只向 DeepSeek 官方接口发送本次请求的密钥和日志片段。应用不在服务端保存密钥，也不从环境变量、Cloudflare 绑定或配置文件读取共享密钥。模型为 `deepseek-flash`，用量按 [DeepSeek 的模型价格](https://api-docs.deepseek.com/quick_start/pricing/)计费。
 
-点击「AI 深度分析」会生成一份待发送预览，优先包含根因及附近证据，最多 120 行、12,000 个字符。自动遮盖范围包括常见密码、令牌、连接串凭据和邮箱。请人工检查剩余敏感信息，确认后才会由本机服务转发到 DeepSeek。模型超时或结果不完整时保留本地报告。仅部署静态 dist 目录时，仍可使用本地分析，AI 接口需要配套的 Node.js 服务。
+点击「AI 深度分析」会生成一份待发送预览，优先包含根因及附近证据，最多 120 行、12,000 个字符。自动遮盖范围包括常见密码、令牌、连接串凭据和邮箱。请人工检查剩余敏感信息，确认后才会转发到 DeepSeek。模型超时或结果不完整时保留本地报告。
 
-## 部署到 Vercel
+## 部署到 Cloudflare Pages
 
-在 Vercel 导入仓库根目录，使用项目中的 `vercel.json` 构建 Vite 前端和 `api/analyze.js` 函数。也可以在已登录 Vercel CLI 的项目根目录运行 `vercel deploy --prod`。无需在 Vercel 配置共享的 DeepSeek 密钥。单独上传 `dist` 只包含本地分析功能。
+当前项目使用 [Wrangler 直接上传](https://developers.cloudflare.com/pages/get-started/direct-upload/)。发布时请在仓库根目录运行命令，让 Wrangler 一并打包 `functions/api/analyze.js` 和 `dist`。只把静态文件拖入控制台会遗漏 AI 接口。无需在 Cloudflare 设置 DeepSeek 密钥。
 
-部署后打开 HTTPS 地址，在「偏好设置」中输入自己的 API Key，选择 Redis 示例并点击「AI 深度分析」。复核日志后确认发送，检查报告是否定位到第 21 行。清除密钥后，发送按钮应再次禁用。
+使用 Node.js 22.19+ 或 24，在首次发布前通过 `npx wrangler@4.177.0 login` 登录 Cloudflare。首次在自己的账号中部署时，选择自己的项目名，并同步修改 `wrangler.jsonc` 中的 `name`。
+
+```sh
+npm ci
+npm run build
+npx wrangler@4.177.0 pages dev dist
+```
+
+本地验证通过后停止预览，使用以下命令发布生产版本。直接上传模式下，推送 GitHub 代码不会自动更新网站。
+
+```sh
+npx wrangler@4.177.0 pages deploy dist --branch main
+```
+
+部署后打开 HTTPS 地址，在「偏好设置」中输入自己的 API Key 并保存，选择 Redis 示例并点击「AI 深度分析」。复核日志后确认发送，检查报告是否定位到第 21 行。清除密钥后，发送按钮应再次禁用。
 
 ## 验证
 

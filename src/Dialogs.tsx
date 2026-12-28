@@ -52,7 +52,7 @@ function KeySettings({ available, saveKey }: { available: boolean; saveKey: (key
       <button className="btn primary" disabled={!value} onClick={() => save(value)}>保存</button>
       {available && <button className="text-tool" onClick={() => save('')}>清除密钥</button>}
     </div>
-    <p>密钥保存在当前标签页的会话存储中。确认发送时，本站服务端会使用它向 DeepSeek 发起请求，应用不会在服务端保存密钥。</p>
+    <p>密钥保存在当前标签页。确认发送时，网站通过 Cloudflare Pages 函数或本地服务将请求转发给 DeepSeek。应用不会在服务端保存密钥。</p>
   </section>
 }
 

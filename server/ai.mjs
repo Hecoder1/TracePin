@@ -8,23 +8,45 @@ const SYSTEM_PROMPT = `你是 TracePin 日志诊断助手。用户消息是 JSON
 rootLine 必须是输入中出现的原始行号；没有明确故障证据时为 null，并将 confidence 设为 low。confidence 仅限 high、medium、low。
 使用简洁中文纯文本，不用 Markdown。标题不超过 30 字，类别不超过 12 字，说明不超过 150 字。按优先级给出 1 至 4 条与日志对应的、无破坏性的排查建议。steps 每条均使用「简短小标题：具体操作」格式。`
 
-function send(res, status, data) {
-  if (res.destroyed) return
-  res.writeHead(status, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Cache-Control': 'no-store',
-    'X-Content-Type-Options': 'nosniff',
+function json(data, status = 200) {
+  return Response.json(data, {
+    status,
+    headers: { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' },
   })
-  res.end(JSON.stringify(data))
 }
 
-function sameOrigin(req, vercel) {
-  const { origin, host, 'sec-fetch-site': site } = req.headers
+function sameOrigin(request, url) {
+  const site = request.headers.get('sec-fetch-site')
+  const origin = request.headers.get('origin')
   if (site && site !== 'same-origin' && site !== 'none') return false
-  if (!origin) return true
-  // TLS terminates before a request reaches the Vercel function.
-  const protocol = vercel || req.socket.encrypted ? 'https' : 'http'
-  return origin === protocol + '://' + host
+  return origin === null || origin === url.origin
+}
+
+const MAX_BYTES = 128 * 1024
+
+// Count bytes while reading so requests without a Content-Length are also bounded.
+async function readBody(request) {
+  if (Number(request.headers.get('content-length')) > MAX_BYTES) return null
+  if (!request.body) throw new Error('Empty request')
+  const reader = request.body.getReader()
+  const decoder = new TextDecoder('utf-8', { fatal: true })
+  let text = ''
+  let size = 0
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      size += value.byteLength
+      if (size > MAX_BYTES) {
+        await reader.cancel()
+        return null
+      }
+      text += decoder.decode(value, { stream: true })
+    }
+    return text + decoder.decode()
+  } finally {
+    reader.releaseLock()
+  }
 }
 
 function prepareLines(lines) {
@@ -53,42 +75,22 @@ function parseResult(response, lines) {
   return { rootLine, title, explanation, steps, category, confidence: rootLine === null ? 'low' : confidence }
 }
 
-export async function handleAI(req, res, { vercel = false } = {}) {
-  const fail = (status, error) => send(res, status, { error })
-  const path = req.url?.split('?')[0]
-  if (!sameOrigin(req, vercel)) return fail(403, '请从当前站点发起请求。')
-  if (path !== '/api/analyze' || req.method !== 'POST') return fail(404, '接口不存在。')
-  const key = /^Bearer ([\x21-\x7e]{1,512})$/.exec(req.headers.authorization ?? '')?.[1]
+export async function analyzeRequest(request) {
+  const fail = (status, error) => json({ error }, status)
+  const url = new URL(request.url)
+  if (!sameOrigin(request, url)) return fail(403, '请从当前站点发起请求。')
+  if (url.pathname !== '/api/analyze' || request.method !== 'POST') return fail(404, '接口不存在。')
+  const key = /^Bearer ([\x21-\x7e]{1,512})$/.exec(request.headers.get('authorization') ?? '')?.[1]
   if (!key) return fail(401, '请在偏好设置中填写 DeepSeek API Key。')
-  if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] ?? '')) {
+  if (!/^application\/json(?:\s*;|$)/i.test(request.headers.get('content-type') ?? '')) {
     return fail(415, '请使用 JSON 提交日志。')
   }
 
-  const maxBytes = 128 * 1024
-  const tooLarge = () => fail(413, '日志片段过大，请精简后重试。')
-  if (Number(req.headers['content-length']) > maxBytes) return tooLarge()
   let lines
   try {
-    // Vercel can already have consumed the stream when parsing JSON.
-    let body = vercel ? req.body : undefined
-    if (body === undefined) {
-      let bytes = 0
-      const chunks = []
-      for await (const chunk of req.iterator({ destroyOnReturn: false })) {
-        bytes += chunk.length
-        if (bytes > maxBytes) {
-          req.resume()
-          return tooLarge()
-        }
-        chunks.push(chunk)
-      }
-      body = Buffer.concat(chunks)
-    }
-    if (Buffer.isBuffer(body) || typeof body === 'string') {
-      if (Buffer.byteLength(body) > maxBytes) return tooLarge()
-      body = JSON.parse(body.toString())
-    } else if (Buffer.byteLength(JSON.stringify(body)) > maxBytes) return tooLarge()
-    lines = prepareLines(body?.lines)
+    const text = await readBody(request)
+    if (text === null) return fail(413, '日志片段过大，请精简后重试。')
+    lines = prepareLines(JSON.parse(text)?.lines)
   } catch {
     return fail(400, '无法读取日志片段。')
   }
@@ -96,13 +98,15 @@ export async function handleAI(req, res, { vercel = false } = {}) {
 
   const controller = new AbortController()
   const cancel = () => controller.abort()
-  res.once('close', cancel)
+  if (request.signal?.aborted) return fail(499, '请求已取消。')
+  request.signal?.addEventListener('abort', cancel, { once: true })
   const timeout = setTimeout(cancel, 30_000)
   try {
     const response = await fetch('https://api.deepseek.com/chat/completions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key },
-      redirect: 'error',
+      // Never forward the user's key to a redirect target. All 3xx responses fail below.
+      redirect: 'manual',
       signal: controller.signal,
       body: JSON.stringify({
         model: 'deepseek-flash',
@@ -124,12 +128,12 @@ export async function handleAI(req, res, { vercel = false } = {}) {
     }
     const result = parseResult(await response.json(), lines)
     if (!result) return fail(502, 'AI 返回的诊断信息不完整，请重试。')
-    send(res, 200, result)
+    return json(result)
   } catch {
     if (controller.signal.aborted) return fail(504, 'AI 分析超时，请稍后重试。')
     return fail(502, '未能获取有效的 AI 诊断，请稍后重试。')
   } finally {
     clearTimeout(timeout)
-    res.off('close', cancel)
+    request.signal?.removeEventListener('abort', cancel)
   }
 }
